@@ -619,3 +619,46 @@ class Coach(threading.Thread):
                 self.ds["next_review"] = now + 45 * 60
                 tray.notify("Review your day", "Two minutes: what went well, what didn't, one lesson, "
                                                "and tomorrow's focus.", self.url + "#review")
+
+    def _plan_card(self, pdate, routine):
+        st = routine["settings"]
+        draft = get_plan(pdate, routine)
+        n = len(draft["blocks"])
+        body = ("Pulse needs today's routine before your day gets going. "
+                + (f"{n} block{'s' if n != 1 else ''} from your routine {'are' if n != 1 else 'is'} ready to review. "
+                   if n else "")
+                + "It takes two minutes.")
+        soon = [d for d in upcoming_deadlines(routine, pdate, 3) if d["days_left"] >= 0]
+        if soon:
+            d = soon[0]
+            when = "today" if d["days_left"] == 0 else "tomorrow" if d["days_left"] == 1 else f"in {d['days_left']} days"
+            body += f" Due {when}: {d['title']}."
+        left = st["max_snoozes"] - self.ds["snoozes"]
+        buttons = [("plan", "Plan my day")] + ([("snooze", "In 10 min")] if left > 0 else [])
+        foot = (f"{left} snooze{'s' if left != 1 else ''} left today." if left > 0
+                else "No snoozes left. Lock in your plan to make this go away.")
+        self.tray.show_card("plan", "Plan your day first", body, buttons, foot=foot)
+
+    def _handle_answers(self, pdate, routine, now):
+        with self._alock:
+            answers, self._answers = self._answers, []
+        for kind, bid in answers:
+            if kind == "plan":
+                if bid == "snooze":
+                    self.ds["snoozes"] += 1
+                else:
+                    self._open("#plan")
+                self.ds["next_plan_card"] = now + 600
+            elif kind == "checkin" and self.pending_checkin:
+                rec, self.pending_checkin = self.pending_checkin, None
+
+                def apply(p, rec=rec, bid=bid):
+                    for c in p.get("checkins", []):
+                        if c["t"] == rec["t"] and c["block"] == rec["block"]:
+                            c["answer"] = bid
+                    if bid == "yes":
+                        p.setdefault("credits", {})
+                        p["credits"][rec["block"]] = p["credits"].get(rec["block"], 0) + rec["idle"]
+                update_plan(pdate, apply, routine)
+                if bid == "change":
+                    self._open("#plan")
