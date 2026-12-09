@@ -455,3 +455,167 @@ def upcoming_deadlines(routine, today, days=60):
         if d and not dl.get("done") and d < today:
             out.append({**dl, "days_left": (d - today).days})
     return sorted(out, key=lambda x: x["days_left"])
+
+
+# ---- the Coach: enforces the plan, checks in, asks for a review ------------------------------
+class Coach(threading.Thread):
+    TICK = 10
+
+    def __init__(self, db_path, rules, tracker, tray, url):
+        super().__init__(name="coach", daemon=True)
+        self.db_path, self.rules, self.tracker, self.tray, self.url = db_path, rules, tracker, tray, url
+        self.stop_event = threading.Event()
+        self._answers, self._alock = [], threading.Lock()
+        self.day, self.ds = None, {}
+        self.pending_checkin = None
+        self.status = {}
+        if tray:
+            tray.card_handlers["plan"] = lambda bid: self._answer("plan", bid)
+            tray.card_handlers["checkin"] = lambda bid: self._answer("checkin", bid)
+
+    def stop(self):
+        self.stop_event.set()
+
+    def _answer(self, kind, bid):
+        with self._alock:
+            self._answers.append((kind, bid))
+
+    def _open(self, frag):
+        threading.Thread(target=webbrowser.open, args=(self.url + frag,), daemon=True).start()
+
+    def run(self):
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        while not self.stop_event.is_set():
+            try:
+                self.tick(conn, time.time())
+            except Exception:
+                log.exception("coach tick failed")
+            self.stop_event.wait(self.TICK)
+        conn.close()
+
+    def _current(self):
+        st = self.tracker.state()
+        info, exempt = None, False
+        if st.get("exe"):
+            info = self.rules.enrich(st["exe"], st["app"], st["title"], st["host"], st["browser"])
+            exempt = self.rules.is_exempt(st["exe"], st["host"], st.get("url"), st["title"], info["cat"])
+        return st.get("status"), exempt
+
+    def tick(self, conn, now):
+        routine = load_routine()
+        st = routine["settings"]
+        pdate = plan_date_for(now, st)
+        if self.day != pdate:
+            self.day = pdate
+            self.ds = {"opened": False, "next_plan_card": 0.0, "snoozes": 0, "review_nudges": 0, "next_review": 0.0}
+            self.pending_checkin = None
+        status, exempt = self._current()
+        paused = self.tracker.paused
+        active = status in ("tracking", "asking") and not paused
+        self._handle_answers(pdate, routine, now)
+        plan = read_plan(pdate)
+        confirmed = bool(plan and plan.get("confirmed"))
+        tray = self.tray
+        showing = tray.card_showing() if tray else None
+
+        # 1. no plan yet: make the user plan the day
+        if not confirmed and st["enforce_plan"]:
+            if active and not exempt:
+                if not self.ds["opened"]:
+                    self.ds["opened"] = True
+                    self.ds["next_plan_card"] = now + 60
+                    self._open("#plan")
+                elif now >= self.ds["next_plan_card"] and showing not in ("plan", "idle") and tray:
+                    self._plan_card(pdate, routine)
+                    self.ds["next_plan_card"] = now + 60 * st["plan_reminder_minutes"]
+            elif showing == "plan":
+                tray.hide_card("plan")
+        elif showing == "plan":
+            tray.hide_card("plan")
+
+        self.status = {"date": pdate.isoformat(), "confirmed": confirmed, "current": None}
+        if not confirmed:
+            return
+
+        # 2. a locked-in plan: announce blocks, check in, wrap up
+        notified = set(plan.get("notified", []))
+        new_keys, new_checkins, current = [], [], None
+        for b in plan["blocks"]:
+            s, e = block_span(pdate, b, st)
+            scored = b["category"] != "Away"
+            if s <= now < e:
+                current = (b, s, e)
+            if s <= now < min(e, s + 300) and f"start:{b['id']}" not in notified and active:
+                new_keys.append(f"start:{b['id']}")
+                extra = f" Pulse checks in every {st['checkin_minutes']} min." if scored and st["checkins"] else ""
+                if tray:
+                    tray.notify(f"Now: {b['title']}", f"{clock(s)} – {clock(e)} · {b['category']}.{extra}", self.url + "#plan")
+            if e <= now < e + 900 and f"end:{b['id']}" not in notified:
+                new_keys.append(f"end:{b['id']}")
+                if scored and tray and status != "locked":
+                    ev = report.load_events(conn, s, e, self.rules)
+                    w = window_stats(ev, b, s, e)
+                    on = min(e - s, w["on"] + float(plan.get("credits", {}).get(b["id"], 0)))
+                    nxt = next((x for x in plan["blocks"] if block_span(pdate, x, st)[0] >= e), None)
+                    tail = f" Next: {nxt['title']} at {clock(block_span(pdate, nxt, st)[0])}." if nxt else ""
+                    tray.notify(f"Done: {b['title']}",
+                                f"{fmt(on)} of {fmt(e - s)} on plan ({round(on / (e - s) * 100)}%).{tail}", self.url + "#plan")
+
+        if current:
+            b, s, e = current
+            self.status["current"] = {"title": b["title"], "category": b["category"], "end": e, "start": s}
+        if (current and current[0]["category"] != "Away" and st["checkins"] and not paused
+                and status not in ("locked", None) and showing != "idle"):
+            b, s, e = current
+            n = st["checkin_minutes"] * 60
+            k = int((now - s) // n)
+            key = f"ci:{b['id']}:{k}"
+            if k >= 1 and key not in notified:
+                new_keys.append(key)
+                t0 = max(s, now - n)
+                w = window_stats(report.load_events(conn, t0, now, self.rules), b, t0, now)
+                rec = {"t": now, "block": b["id"], "title": b["title"], "on": round(w["on"]), "off": round(w["off"]),
+                       "other": round(w["other"]), "idle": round(w["idle"]), "top": w["top"], "answer": None}
+                span, mins, left = now - t0, round((now - t0) / 60), fmt(e - now)
+                tracked = w["on"] + w["off"] + w["other"]
+                if exempt:
+                    rec["verdict"] = "meeting"
+                elif tracked < 0.25 * span:
+                    rec["verdict"] = "away"
+                    self.pending_checkin = rec
+                    tray and tray.show_card(
+                        "checkin", f"Check-in · {b['title']}",
+                        f"Pulse saw almost no laptop activity in the last {mins} min. Were you on plan away "
+                        f"from the laptop, like reading or solving on paper?",
+                        [("yes", "Yes, I was on plan"), ("no", "No")], foot=f"{left} left in this block.")
+                elif w["on"] >= 0.6 * span or w["on"] >= 0.75 * tracked:
+                    rec["verdict"] = "on"
+                    tray and tray.notify(f"On plan · {b['title']}",
+                                         f"{fmt(w['on'])} of the last {mins} min on plan. {left} left in this block.")
+                else:
+                    rec["verdict"] = "off"
+                    self.pending_checkin = rec
+                    what = ", ".join(f"{fmt(x['secs'])} {x['name']}" for x in w["top"]) or "other things"
+                    tray and tray.show_card(
+                        "checkin", f"Off plan · {b['title']}",
+                        (f"Last {mins} min: {fmt(w['on'])} on plan, then {what}." if w["on"] >= 60
+                         else f"Last {mins} min: nothing on plan. You were on {what}."),
+                        [("back", "Back to plan"), ("change", "Change my plan")], foot=f"{left} left in this block.")
+                new_checkins.append(rec)
+
+        if new_keys or new_checkins:
+            def apply(p):
+                p.setdefault("notified", []).extend(k for k in new_keys if k not in p["notified"])
+                p.setdefault("checkins", []).extend(new_checkins)
+            update_plan(pdate, apply, routine)
+            plan = read_plan(pdate)
+
+        # 3. evening review
+        if not plan.get("review") and active and tray:
+            ends = [block_span(pdate, b, st)[1] for b in plan["blocks"]]
+            due = max([at(pdate, st["review_after"], st)] + [x + 600 for x in ends])
+            if now >= due and self.ds["review_nudges"] < 3 and now >= self.ds["next_review"]:
+                self.ds["review_nudges"] += 1
+                self.ds["next_review"] = now + 45 * 60
+                tray.notify("Review your day", "Two minutes: what went well, what didn't, one lesson, "
+                                               "and tomorrow's focus.", self.url + "#review")
