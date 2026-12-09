@@ -223,3 +223,105 @@ def clean_item(raw, existing=None):
     it["note"] = _s(raw.get("note"), 300)
     it["skip"] = [x for x in (existing or {}).get("skip", []) if _date(x)]
     return it
+
+
+# ---- daily plans --------------------------------------------------------------------------
+def plan_path(d):
+    return os.path.join(PLANS_DIR, d.isoformat() + ".json")
+
+
+def _new_plan(d):
+    return {"date": d.isoformat(), "created": time.time(), "confirmed": None, "changes": 0, "last_change": None,
+            "blocks": [], "habits": [], "priorities": [{"text": "", "done": False} for _ in range(3)],
+            "skipped_items": [], "checkins": [], "credits": {}, "notified": [], "review": None, "final": None}
+
+
+def _sort_blocks(plan, settings):
+    ds = hm(settings["day_starts_at"])
+    plan["blocks"].sort(key=lambda b: (hm(b["start"]) - ds) % 1440)
+
+
+def _sync(plan, d, routine):
+    """Pulls routine items that fall on this day into a plan that isn't locked in yet."""
+    if plan.get("confirmed"):
+        return
+    have = {b.get("item") for b in plan["blocks"]} | {h.get("item") for h in plan["habits"]}
+    for it in routine["items"]:
+        if it["id"] in have or it["id"] in plan["skipped_items"] or not occurs(it, d):
+            continue
+        if it.get("start"):
+            plan["blocks"].append({"id": "r-" + it["id"], "title": it["title"], "category": it["category"],
+                                   "start": it["start"], "end": it["end"], "item": it["id"],
+                                   "goal": it.get("goal"), "match": it.get("match", [])})
+        else:
+            plan["habits"].append({"id": "h-" + it["id"], "title": it["title"], "item": it["id"], "done": False})
+    _sort_blocks(plan, routine["settings"])
+
+
+def read_plan(d):
+    with _lock:
+        return _read(plan_path(d), None)
+
+
+def get_plan(d, routine=None):
+    """The saved plan, or a draft built from the routine (not saved)."""
+    routine = routine or load_routine()
+    with _lock:
+        p = _read(plan_path(d), None) or _new_plan(d)
+        _sync(p, d, routine)
+        return p
+
+
+def update_plan(d, fn, routine=None):
+    """Read-modify-write a plan under the lock. fn(plan) changes it in place."""
+    routine = routine or load_routine()
+    with _lock:
+        p = _read(plan_path(d), None) or _new_plan(d)
+        _sync(p, d, routine)
+        fn(p)
+        _write(plan_path(d), p)
+        return p
+
+
+def _clean_block(b):
+    title = _s(b.get("title"), 80)
+    start, end = _s(b.get("start"), 5), _s(b.get("end"), 5)
+    if not title:
+        raise ValueError("Every block needs a name.")
+    if not (_HM.match(start) and _HM.match(end)) or start == end:
+        raise ValueError(f"\"{title}\": times must look like 09:30 and the end must differ from the start.")
+    return {"id": _s(b.get("id"), 20) or "b-" + _id(), "title": title,
+            "category": b.get("category") if b.get("category") in BLOCK_CATEGORIES else "Focus",
+            "start": start, "end": end, "item": _s(b.get("item"), 20) or None,
+            "goal": _s(b.get("goal"), 20) or None,
+            "match": [m for m in (_s(x, 40).lower() for x in (b.get("match") or [])) if m][:12]}
+
+
+def save_plan(d, body, routine):
+    blocks = [_clean_block(b) for b in (body.get("blocks") or [])][:40]
+    pri = [{"text": _s(p.get("text"), 140), "done": bool(p.get("done"))} for p in (body.get("priorities") or [])][:3]
+    while len(pri) < 3:
+        pri.append({"text": "", "done": False})
+    habits_done = {h.get("id"): bool(h.get("done")) for h in (body.get("habits") or [])}
+    skipped = [_s(x, 20) for x in (body.get("skipped_items") or [])][:100]
+    confirm = bool(body.get("confirm"))
+    if confirm and not blocks and not any(p["text"] for p in pri):
+        raise ValueError("Add at least one block or one priority before locking in your day.")
+
+    def apply(p):
+        was = p.get("confirmed")
+        old = [(b["start"], b["end"], b["title"], b["category"]) for b in p["blocks"]]
+        p["blocks"], p["priorities"], p["skipped_items"] = blocks, pri, skipped
+        p["habits"] = [h for h in p["habits"] if h.get("item") not in skipped]
+        for h in p["habits"]:
+            if h["id"] in habits_done:
+                h["done"] = habits_done[h["id"]]
+        _sort_blocks(p, routine["settings"])
+        new = [(b["start"], b["end"], b["title"], b["category"]) for b in p["blocks"]]
+        if was and old != new:
+            p["changes"] = p.get("changes", 0) + 1
+            p["last_change"] = time.time()
+        if confirm and not was:
+            p["confirmed"] = time.time()
+        p["final"] = None
+    return update_plan(d, apply, routine)
