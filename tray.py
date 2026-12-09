@@ -10,6 +10,7 @@ import math
 import os
 import struct
 import threading
+import time
 import webbrowser
 
 log = logging.getLogger("pulse.tray")
@@ -101,6 +102,7 @@ SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x10, 0x40
 HWND_TOPMOST = wt.HWND(-1)
 SPI_GETWORKAREA = 0x30
 DT_CENTER, DT_VCENTER, DT_SINGLELINE, DT_WORDBREAK, DT_NOPREFIX, DT_END_ELLIPSIS = 0x1, 0x4, 0x20, 0x10, 0x800, 0x8000
+DT_CALCRECT = 0x400
 TME_LEAVE = 0x2
 IDC_ARROW, IDC_HAND = 32512, 32649
 WDA_EXCLUDEFROMCAPTURE = 0x11
@@ -132,6 +134,9 @@ user32.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
 user32.LoadCursorW.restype = wt.HANDLE
 user32.SetCursor.argtypes = [wt.HANDLE]
 user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+user32.GetDC.argtypes = [wt.HWND]
+user32.GetDC.restype = wt.HDC
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
 gdi32.CreateFontW.argtypes = [ctypes.c_int] * 5 + [wt.DWORD] * 8 + [wt.LPCWSTR]
 gdi32.CreateFontW.restype = wt.HFONT
 gdi32.CreateSolidBrush.argtypes = [wt.COLORREF]
@@ -245,6 +250,9 @@ class Tray(threading.Thread):
         self._icon_name = "active"
         self._balloon_url = None
         self._lock = threading.Lock()
+        self._card = None           # the corner card on screen now
+        self._pending = None        # the card asked for, not yet shown
+        self.card_handlers = {}     # kind -> function(button id)
 
     # ---- thread ----------------------------------------------------------------
     def run(self):
@@ -260,7 +268,6 @@ class Tray(threading.Thread):
         except Exception:
             pass
         self.prompt_hwnd = None
-        self._prompt_info = None
         self._hover = -1
         os.makedirs(self.icon_dir, exist_ok=True)
         paths = {"active": os.path.join(self.icon_dir, "pulse.ico"),
@@ -326,7 +333,7 @@ class Tray(threading.Thread):
                 self._show_prompt()
                 return 0
             if msg == self.WM_PROMPT_HIDE:
-                self._hide_prompt()
+                self._hide_prompt(wparam)
                 return 0
             if msg == WM_CLOSE:
                 if self.prompt_hwnd:
@@ -376,7 +383,10 @@ class Tray(threading.Thread):
         elif cmd == self.CMD_QUIT:
             threading.Thread(target=self.on_quit, daemon=True).start()
 
-    # ---- "Still there?" card (runs on the tray thread) ------------------------------
+    # ---- corner cards: "Still there?", plan reminders, check-ins (tray thread) -------
+    CARD_PRIORITY = {"idle": 3, "checkin": 2, "plan": 1, "review": 1}
+    CARD_CODES = {"idle": 1, "checkin": 2, "plan": 3, "review": 4}
+
     def _create_prompt(self):
         hinst = kernel32.GetModuleHandleW(None)
         self._prompt_proc_ref = WNDPROC(self._prompt_proc)
@@ -386,10 +396,10 @@ class Tray(threading.Thread):
         wc.lpfnWndProc = self._prompt_proc_ref
         wc.hInstance = hinst
         wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(IDC_ARROW))
-        wc.lpszClassName = "PulseStillThere"
+        wc.lpszClassName = "PulseCard"
         user32.RegisterClassExW(ctypes.byref(wc))
         self.prompt_hwnd = user32.CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, "PulseStillThere", "Pulse: still there?",
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, "PulseCard", "Pulse",
             WS_POPUP, 0, 0, 10, 10, None, None, hinst, None)
         try:   # keep it out of screen shares, recordings and proctoring captures
             user32.SetWindowDisplayAffinity(self.prompt_hwnd, WDA_EXCLUDEFROMCAPTURE)
@@ -400,9 +410,13 @@ class Tray(threading.Thread):
             dwmapi.DwmSetWindowAttribute(self.prompt_hwnd, 33, ctypes.byref(pref), 4)
 
     def _show_prompt(self):
-        info = self._prompt_info
+        info, self._pending = self._pending, None
         if not info:
             return
+        cur = self._card
+        if (cur and cur["kind"] != info["kind"]
+                and self.CARD_PRIORITY.get(cur["kind"], 0) > self.CARD_PRIORITY.get(info["kind"], 0)):
+            return                                   # a more important card is up; the caller asks again later
         if not self.prompt_hwnd:
             self._create_prompt()
         try:
@@ -418,29 +432,50 @@ class Tray(threading.Thread):
         if not getattr(self, "_fonts", None) or self._fonts[0] != s:
             mk = lambda px, weight: gdi32.CreateFontW(-round(px * s), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
             self._fonts = (s, mk(19, 600), mk(14.5, 400), mk(13, 400), mk(14, 600))
-        W, H = round(380 * s), round(178 * s)
-        P, bh, by = round(18 * s), round(36 * s), round(126 * s)
-        split = round(204 * s)
-        self._btns = [("I'm here, keep counting", (P, by, split, by + bh)),
-                      ("I was away", (split + round(10 * s), by, W - P, by + bh))]
+        W, P = round(400 * s), round(18 * s)
+        # measure the body so long check-ins get a taller card
+        hdc = user32.GetDC(self.prompt_hwnd)
+        old = gdi32.SelectObject(hdc, self._fonts[2])
+        r = wt.RECT(0, 0, W - 2 * P, 0)
+        user32.DrawTextW(hdc, info["body"], -1, ctypes.byref(r), DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT)
+        gdi32.SelectObject(hdc, old)
+        user32.ReleaseDC(self.prompt_hwnd, hdc)
+        y = round(44 * s)
+        hb = min(r.bottom, round(110 * s))
+        self._layout = {"body": (P, y, W - P, y + hb), "foot": None}
+        y += hb
+        if info.get("foot"):
+            y += round(6 * s)
+            self._layout["foot"] = (P, y, W - P, y + round(20 * s))
+            y += round(20 * s)
+        y += round(14 * s)
+        bh, gap, n = round(36 * s), round(10 * s), len(info["buttons"])
+        bw = (W - 2 * P - gap * (n - 1)) // max(1, n)
+        self._btns = [(bid, label, (P + i * (bw + gap), y, P + i * (bw + gap) + bw, y + bh))
+                      for i, (bid, label) in enumerate(info["buttons"])]
+        H = y + bh + round(16 * s)
         self._hover = -1
+        self._card = info
         wa = wt.RECT()
         user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0)
-        x, y = wa.right - W - round(16 * s), wa.bottom - H - round(16 * s)
-        user32.SetWindowPos(self.prompt_hwnd, HWND_TOPMOST, x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        x, yy = wa.right - W - round(16 * s), wa.bottom - H - round(16 * s)
+        user32.SetWindowPos(self.prompt_hwnd, HWND_TOPMOST, x, yy, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW)
         user32.SetTimer(self.prompt_hwnd, 1, 1000, None)
         user32.InvalidateRect(self.prompt_hwnd, None, True)
 
-    def _hide_prompt(self):
+    def _hide_prompt(self, code=0):
+        card = self._card
+        if card and code and self.CARD_CODES.get(card["kind"]) != code:
+            return                                   # asked to hide a different card
         if self.prompt_hwnd:
             user32.KillTimer(self.prompt_hwnd, 1)
             user32.ShowWindow(self.prompt_hwnd, SW_HIDE)
-        self._prompt_info = None
+        self._card = None
 
     def _hit(self, lparam):
         x = ctypes.c_short(lparam & 0xFFFF).value
         y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
-        for i, (_, (l, t, r, b)) in enumerate(getattr(self, "_btns", [])):
+        for i, (_, _, (l, t, r, b)) in enumerate(getattr(self, "_btns", [])):
             if l <= x < r and t <= y < b:
                 return i
         return -1
@@ -475,13 +510,17 @@ class Tray(threading.Thread):
                 return 1
             if msg == WM_LBUTTONUP_:
                 h = self._hit(lparam)
-                if h != -1:
+                if h != -1 and self._card:
+                    kind, bid = self._card["kind"], self._btns[h][0]
                     self._hide_prompt()
-                    if self.on_idle_answer:
-                        self.on_idle_answer("here" if h == 0 else "away")
+                    if kind == "idle":
+                        if self.on_idle_answer:
+                            self.on_idle_answer(bid)
+                    elif self.card_handlers.get(kind):
+                        self.card_handlers[kind](bid)
                 return 0
         except Exception:
-            log.exception("prompt message failed")
+            log.exception("card message failed")
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _paint_prompt(self, hwnd):
@@ -504,18 +543,20 @@ class Tray(threading.Thread):
                 user32.DrawTextW(hdc, t, -1, ctypes.byref(r), flags | DT_NOPREFIX)
                 gdi32.SelectObject(hdc, old)
 
-            info = self._prompt_info or {"label": "", "idle": 0, "deadline": 0}
+            card = self._card
+            if not card:
+                return
             P, W = round(18 * s), rc.right
-            mins = max(1, round(info["idle"] / 60))
-            text("Still there?", f_title, th["ink"], (P, round(14 * s), W - P, round(42 * s)), DT_SINGLELINE)
-            text(f"No mouse or keyboard for {mins} min. Pulse is counting this as {info['label']}.",
-                 f_body, th["ink2"], (P, round(44 * s), W - P, round(88 * s)), DT_WORDBREAK | DT_END_ELLIPSIS)
-            import time as _t
-            left = max(0, int(info["deadline"] - _t.time()))
-            text(f"No answer in {left // 60}:{left % 60:02d} and those quiet minutes won't count.",
-                 f_small, th["muted"], (P, round(92 * s), W - P, round(114 * s)), DT_SINGLELINE | DT_END_ELLIPSIS)
+            text(card["title"], f_title, th["ink"], (P, round(14 * s), W - P, round(42 * s)), DT_SINGLELINE | DT_END_ELLIPSIS)
+            text(card["body"], f_body, th["ink2"], self._layout["body"], DT_WORDBREAK | DT_END_ELLIPSIS)
+            if self._layout["foot"]:
+                foot = card["foot"]
+                if card.get("deadline"):
+                    left = max(0, int(card["deadline"] - time.time()))
+                    foot = foot.replace("{left}", f"{left // 60}:{left % 60:02d}")
+                text(foot, f_small, th["muted"], self._layout["foot"], DT_SINGLELINE | DT_END_ELLIPSIS)
             rad = round(16 * s)
-            for i, (label, (l, t, r, b)) in enumerate(self._btns):
+            for i, (_, label, (l, t, r, b)) in enumerate(self._btns):
                 primary = i == 0
                 fill = th[("pri" if primary else "sec") + ("_hover" if self._hover == i else "")]
                 brush, pen = gdi32.CreateSolidBrush(fill), gdi32.CreatePen(0, 1, fill)
@@ -526,7 +567,7 @@ class Tray(threading.Thread):
                 gdi32.DeleteObject(brush)
                 gdi32.DeleteObject(pen)
                 text(label, f_btn, th["pri_ink"] if primary else th["ink"], (l, t, r, b),
-                     DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
         finally:
             user32.EndPaint(hwnd, ctypes.byref(ps))
 
@@ -534,14 +575,31 @@ class Tray(threading.Thread):
     def can_prompt(self):
         return bool(self.hwnd)
 
-    def ask_idle(self, label, idle_secs, deadline):
-        self._prompt_info = {"label": label, "idle": idle_secs, "deadline": deadline}
+    def show_card(self, kind, title, body, buttons, foot=None, deadline=None):
+        """A small corner card that never takes focus. buttons: [(id, label), ...], first is primary.
+        A click calls card_handlers[kind](id). `foot` may contain {left}, a countdown to `deadline`."""
+        self._pending = {"kind": kind, "title": title, "body": body, "buttons": list(buttons),
+                         "foot": foot, "deadline": deadline}
         if self.hwnd:
             user32.PostMessageW(self.hwnd, self.WM_PROMPT_SHOW, 0, 0)
 
-    def hide_idle(self):
+    def hide_card(self, kind=None):
         if self.hwnd:
-            user32.PostMessageW(self.hwnd, self.WM_PROMPT_HIDE, 0, 0)
+            user32.PostMessageW(self.hwnd, self.WM_PROMPT_HIDE, self.CARD_CODES.get(kind, 0), 0)
+
+    def card_showing(self):
+        card = self._card
+        return card["kind"] if card else None
+
+    def ask_idle(self, label, idle_secs, deadline):
+        mins = max(1, round(idle_secs / 60))
+        self.show_card("idle", "Still there?",
+                       f"No mouse or keyboard for {mins} min. Pulse is counting this as {label}.",
+                       [("here", "I'm here, keep counting"), ("away", "I was away")],
+                       foot="No answer in {left} and those quiet minutes won't count.", deadline=deadline)
+
+    def hide_idle(self):
+        self.hide_card("idle")
 
     def set_tooltip(self, text):
         if text != self._tip:
