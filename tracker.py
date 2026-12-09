@@ -373,6 +373,7 @@ class Tracker(threading.Thread):
                         "app": snap["app"] if snap else None,
                         "title": snap["title"] if snap else None,
                         "host": snap["host"] if snap else None,
+                        "url": snap["url"] if snap else None,
                         "browser": snap["browser"] if snap else None,
                         "updated": now,
                     }
