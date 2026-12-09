@@ -60,6 +60,37 @@ Every Sunday after 8 PM, a notification sums up your week. Click it to open the 
 - **Download as CSV:** the link at the bottom of the dashboard downloads the day or week on screen. It opens in Excel or Google Sheets.
 - **Delete old history automatically:** set `"keep_days": 90` in `rules.json` to keep only the last 90 days. The default `0` keeps everything.
 
+## Your daily plan (compulsory)
+
+Pulse makes you plan each day before it gets going:
+
+- The first time you use the laptop each day, the **Plan** page opens by itself.
+- A **"Plan your day first"** card in the corner comes back every 5 minutes until you press **Lock in my day**. You can snooze it twice a day; after that the only button is "Plan my day".
+- It never appears during Meet, Teams, Zoom or online tests.
+
+On the Plan page, your routine has already filled in what repeats today. Adjust it, add the rest (quick buttons for Study, Coding, Class, Break, Gym…), pick your **top 3 priorities**, and lock it in. You can also plan tomorrow tonight with the › arrow.
+
+### Through the day
+
+- **Block start:** a notification tells you what's next.
+- **Check-in every 20 minutes** inside each block. Pulse compares what you actually did with the plan:
+  - On track: a short "On plan" notification.
+  - Off plan: a card that needs an answer, **Back to plan** or **Change my plan**. It shows what pulled you away, for example "18m YouTube, 2m Instagram".
+  - Hardly any laptop activity: it asks whether you were on plan away from the laptop, so reading a book or solving on paper still counts.
+- **Block end:** a notification with your score for that block, for example "1h 32m of 2h on plan (77%)", and what's next.
+- **Plan vs actual:** the Plan page shows your plan and what you really did side by side, plus a **plan score**, a **planning streak** and a **followed streak**.
+- **Evening review** (after 9:30 PM or your last block): how the day went, energy, what went well, what didn't, one lesson, and tomorrow's focus. Then **Plan tomorrow →**.
+
+How a block is checked:
+
+| Block kind | Counts as on plan |
+|---|---|
+| Study, Coding, AI, Productivity… | Time in apps and sites of that category |
+| Focus | Any coding, study, AI or productivity work |
+| Away (class, gym, meals) | Not scored |
+
+Use ⋯ on a block, or "Also counts as on plan" in Routine, to add apps or sites that should also count, for example `arxiv, acrobat` for paper reading.
+
 ## "Still there?" check
 
 When you haven't touched the mouse or keyboard for 3 minutes, a small card appears in the bottom-right corner:
@@ -104,6 +135,9 @@ To change the wait times or add a test site, edit `idle_check` and `no_idle_chec
 | `server.py` | The local dashboard server; it only answers this computer |
 | `tray.py` | Tray icon, menu and Windows notifications (the icon is drawn in code) |
 | `wellbeing.py` | Limits, the focus goal, alerts and the Sunday report reminder |
+| `routine.py` | Routine, daily plans, plan vs actual, the Coach (plan reminders, check-ins, review), Me page data |
+| `dashboard/*.js`, `pages.css` | The Plan, Routine and Me pages |
+| `data/routine.json`, `data/plans/`, `data/profile.json` | Your routine, each day's plan and review, and your Me page (never committed) |
 | `data/limits.json` | Your limits and goal |
 | `dashboard/index.html` | The dashboard |
 | `data/pulse.db` | Your history (SQLite) |
