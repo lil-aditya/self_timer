@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -13,13 +14,16 @@ from urllib.parse import parse_qs, urlparse
 
 from categorize import CATEGORIES, DISTRACTING, PRODUCTIVE, Rules
 import report
+import routine
 
 log = logging.getLogger("pulse.server")
 BASE = os.path.dirname(os.path.abspath(__file__))
 DASHBOARD = os.path.join(BASE, "dashboard", "index.html")
+STATIC = re.compile(r"^/static/([a-z0-9_-]+\.(js|css))$")
+TYPES = {"js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8"}
 
 
-def make_server(port, db_path, rules: Rules, tracker, on_quit, limits, notify=None):
+def make_server(port, db_path, rules: Rules, tracker, on_quit, limits, notify=None, coach=None):
     from wellbeing import limit_status, used_for
 
     def limits_payload():
@@ -78,6 +82,16 @@ def make_server(port, db_path, rules: Rules, tracker, on_quit, limits, notify=No
                 if url.path in ("/", "/index.html"):
                     with open(DASHBOARD, "rb") as f:
                         return self._send(200, f.read(), "text/html; charset=utf-8")
+                m = STATIC.match(url.path)
+                if m:
+                    path = os.path.join(BASE, "dashboard", m.group(1))
+                    if not os.path.isfile(path):
+                        return self._send(404, {"error": "not found"})
+                    with open(path, "rb") as f:
+                        return self._send(200, f.read(), TYPES[m.group(2)])
+                r = routine.api_get(url.path, q, db_path, rules)
+                if r:
+                    return self._send(*r)
                 if url.path == "/api/summary":
                     d = self._parse_date(q)
                     view = q.get("view", ["day"])[0]
@@ -94,6 +108,7 @@ def make_server(port, db_path, rules: Rules, tracker, on_quit, limits, notify=No
                         st.update(rules.enrich(st["exe"], st["app"], st["title"], st["host"], st["browser"]))
                     st["now"] = time.time()
                     st["paused"] = tracker.paused
+                    st["plan"] = coach.status if coach else None
                     return self._send(200, st)
                 if url.path == "/api/limits":
                     return self._send(200, limits_payload())
@@ -133,6 +148,9 @@ def make_server(port, db_path, rules: Rules, tracker, on_quit, limits, notify=No
             try:
                 n = int(self.headers.get("Content-Length", "0") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                r = routine.api_post(url.path, body, db_path, rules)
+                if r:
+                    return self._send(*r)
                 if url.path == "/api/override":
                     rules.set_override(body.get("kind"), body.get("key"), body.get("category"))
                     return self._send(200, {"ok": True})
