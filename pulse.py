@@ -143,6 +143,7 @@ def run():
     from tracker import Tracker, HAVE_UIA
     from tray import Tray
     from wellbeing import Limits, Monitor, fmt
+    from routine import Coach
 
     init_db(DB_PATH)
     rules = Rules()
@@ -152,11 +153,14 @@ def run():
 
     httpd = None
     monitor = None
+    coach = None
 
     def quit_all():
         tracker.stop()
         if monitor:
             monitor.stop()
+        if coach:
+            coach.stop()
         tray.stop()
         tracker.join(timeout=5)
         if httpd:
@@ -174,9 +178,10 @@ def run():
     tray.ready.wait(5)
     tray.on_idle_answer = tracker.answer     # buttons on the "Still there?" card
     tracker.prompt = tray
+    coach = Coach(DB_PATH, rules, tracker, tray, url())    # daily plan, check-ins, reviews
 
     try:
-        httpd = make_server(port(), DB_PATH, rules, tracker, quit_all, limits, tray.notify)
+        httpd = make_server(port(), DB_PATH, rules, tracker, quit_all, limits, tray.notify, coach)
     except OSError as e:
         log.error("port %s is busy (%s). Change \"port\" in rules.json.", port(), e)
         print(f"Port {port()} is busy. Change \"port\" in rules.json.")
@@ -185,6 +190,7 @@ def run():
         return
     monitor = Monitor(DB_PATH, rules, limits, tracker, tray, url())
     monitor.start()
+    coach.start()
     log.info("Pulse started on %s (browser URLs: %s)", url(), "on" if HAVE_UIA else "title-only")
     print(f"Pulse is tracking. Dashboard: {url()}  (Ctrl+C to stop)")
     try:
@@ -194,6 +200,7 @@ def run():
     finally:
         tracker.stop()
         monitor.stop()
+        coach.stop()
         tray.stop()
         tracker.join(timeout=5)
         log.info("Pulse stopped")
