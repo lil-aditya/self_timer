@@ -325,3 +325,133 @@ def save_plan(d, body, routine):
             p["confirmed"] = time.time()
         p["final"] = None
     return update_plan(d, apply, routine)
+
+
+# ---- plan vs actual -------------------------------------------------------------------------
+def matches(block, e):
+    cat = block["category"]
+    if cat == "Focus" and e["cat"] in PRODUCTIVE:
+        return True
+    if cat == e["cat"]:
+        return True
+    kws = block.get("match") or []
+    if kws:
+        hay = " ".join(str(x or "") for x in (e["exe"], e["app"], e.get("site"), e.get("site_name"),
+                                                e.get("detail"), e.get("page"))).lower()
+        return any(k in hay for k in kws)
+    return False
+
+
+def window_stats(events, block, t0, t1):
+    on = off = other = 0.0
+    tops = {}
+    for e in events:
+        a, b = max(e["t0"], t0), min(e["t1"], t1)
+        if b <= a:
+            continue
+        d = b - a
+        if matches(block, e):
+            on += d
+            continue
+        if e["cat"] in DISTRACTING:
+            off += d
+        else:
+            other += d
+        label = e["detail"] if e["browser"] else e["app"]
+        tops[label] = tops.get(label, 0) + d
+    tracked = on + off + other
+    top = [{"name": k, "secs": round(v)} for k, v in sorted(tops.items(), key=lambda kv: -kv[1])[:3]]
+    return {"on": on, "off": off, "other": other, "idle": max(0.0, (t1 - t0) - tracked), "top": top}
+
+
+def plan_stats(conn, rules, plan, settings, now):
+    d = date.fromisoformat(plan["date"])
+    ds, de = day_span(d, settings)
+    events = report.load_events(conn, ds, min(de, now), rules) if now > ds else []
+    out, num, den, wins = [], 0.0, 0.0, []
+    for b in plan["blocks"]:
+        s, e = block_span(d, b, settings)
+        wins.append((s, e))
+        upto = min(e, now)
+        st = window_stats(events, b, s, upto) if upto > s else {"on": 0, "off": 0, "other": 0, "idle": 0, "top": []}
+        credit = float(plan.get("credits", {}).get(b["id"], 0))
+        elapsed = max(0.0, upto - s)
+        on = min(elapsed, st["on"] + credit)
+        scored = b["category"] != "Away"
+        if scored and elapsed > 0:
+            num += on
+            den += elapsed
+        out.append({"id": b["id"], "start_ts": s, "end_ts": e, "planned": round(e - s), "elapsed": round(elapsed),
+                    "state": "upcoming" if now < s else "active" if now < e else "done",
+                    "on": round(on), "credit": round(credit), "off": round(st["off"]), "other": round(st["other"]),
+                    "idle": round(st["idle"]), "top": st["top"], "scored": scored,
+                    "pct": round(on / elapsed * 100) if scored and elapsed >= 60 else None})
+    # time on the laptop outside every block
+    merged = []
+    for s, e in sorted(wins):
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    tracked = sum(e["d"] for e in events)
+    inside = sum(max(0.0, min(e["t1"], b) - max(e["t0"], a)) for e in events for a, b in merged)
+    return {"blocks": out, "score": round(num / den * 100) if den >= 60 else None,
+            "tracked": round(tracked), "unplanned": round(tracked - inside),
+            "timeline": report.timeline(events), "day_start": ds, "day_end": de}
+
+
+def final_of(conn, rules, d, settings, now, plan=None):
+    """Score of a finished day, cached in its plan file. Returns None if the day wasn't planned."""
+    plan = plan or read_plan(d)
+    if not plan or not plan.get("confirmed"):
+        return None
+    if plan.get("final"):
+        return plan["final"]
+    _, de = day_span(d, settings)
+    st = plan_stats(conn, rules, plan, settings, min(now, de))
+    final = {"score": st["score"], "blocks": {b["id"]: b["on"] for b in st["blocks"]}}
+    if now >= de:
+        update_plan(d, lambda p: p.__setitem__("final", final))
+    return final
+
+
+def history(conn, rules, settings, today, now, days=60):
+    out = []
+    for i in range(days, 0, -1):
+        d = today - timedelta(days=i)
+        p = read_plan(d)
+        f = final_of(conn, rules, d, settings, now, p) if p else None
+        out.append({"date": d.isoformat(), "planned": bool(p and p.get("confirmed")),
+                    "score": f["score"] if f else None, "reviewed": bool(p and p.get("review"))})
+    return out
+
+
+def streaks(hist, settings, today_confirmed):
+    target = settings["on_plan_target"]
+    planned = followed = 0
+    for h in reversed(hist):
+        if not h["planned"]:
+            break
+        planned += 1
+    for h in reversed(hist):
+        if not (h["planned"] and h["score"] is not None and h["score"] >= target):
+            break
+        followed += 1
+    best = run = 0
+    for h in hist:
+        run = run + 1 if (h["planned"] and h["score"] is not None and h["score"] >= target) else 0
+        best = max(best, run)
+    return {"planned": planned + (1 if today_confirmed else 0), "followed": followed, "best_followed": best}
+
+
+def upcoming_deadlines(routine, today, days=60):
+    out = []
+    for dl in routine["deadlines"]:
+        d = _date(dl.get("date"))
+        if d and not dl.get("done") and 0 <= (d - today).days <= days:
+            out.append({**dl, "days_left": (d - today).days})
+    for dl in routine["deadlines"]:          # overdue and not done
+        d = _date(dl.get("date"))
+        if d and not dl.get("done") and d < today:
+            out.append({**dl, "days_left": (d - today).days})
+    return sorted(out, key=lambda x: x["days_left"])
