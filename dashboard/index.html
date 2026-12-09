@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pulse</title>
+<link rel="stylesheet" href="/static/pages.css">
 <style>
 /* Layout: sticky status bar → six stat tiles → day chart (timeline strip over hourly bars) → categories | websites → apps.
    Colors: one fixed hue per category, validated colorblind-safe order; neutrals are warm greys. */
@@ -222,13 +223,19 @@ footer a{color:var(--accent)}
 <header class="top">
   <div class="top-in">
     <div class="brand"><span class="beat" id="beat"></span>Pulse</div>
+    <nav class="tabs" aria-label="Pages">
+      <a href="#activity" data-page="activity">Activity</a>
+      <a href="#plan" data-page="plan">Plan <span class="tab-dot" id="planDot" hidden></span></a>
+      <a href="#routine" data-page="routine">Routine</a>
+      <a href="#me" data-page="me">Me</a>
+    </nav>
     <div class="now" id="now">Connecting…</div>
     <div class="controls">
-      <div class="seg" role="group" aria-label="Range">
+      <div class="seg act-only" role="group" aria-label="Range">
         <button id="v-day" aria-pressed="true">Day</button>
         <button id="v-week" aria-pressed="false">Week</button>
       </div>
-      <div class="datenav">
+      <div class="datenav act-only">
         <button class="icon-btn" id="prev" aria-label="Previous">‹</button>
         <label class="datepick"><span id="dateLabel">Today</span><input type="date" id="dateInput" aria-label="Pick a date"></label>
         <button class="icon-btn" id="next" aria-label="Next">›</button>
@@ -243,6 +250,11 @@ footer a{color:var(--accent)}
     <b>Pulse isn't running.</b> Start it by double-clicking <code>Start Pulse.bat</code> in the pulse folder, then this page reconnects by itself.
   </div>
 
+  <div class="page" id="page-activity">
+  <a class="plan-banner" id="planBanner" href="#plan" hidden>
+    <b>Your day isn't planned yet.</b> <span>Lock in today's routine first. It takes two minutes.</span> <span class="go">Plan my day →</span>
+  </a>
+  <a class="block-banner" id="blockBanner" href="#plan" hidden></a>
   <section class="tiles" id="tiles" aria-label="Summary"></section>
 
   <section class="card" id="dayCard">
@@ -298,6 +310,10 @@ footer a{color:var(--accent)}
   </section>
 
   <footer>Everything stays on this laptop, in <code>pulse/data/pulse.db</code> · <a id="export" href="/api/export.csv">Download this day as CSV</a></footer>
+  </div>
+  <div class="page" id="page-plan" hidden></div>
+  <div class="page" id="page-routine" hidden></div>
+  <div class="page" id="page-me" hidden></div>
 </main>
 <div class="tip" id="tip" hidden></div>
 
@@ -811,7 +827,6 @@ footer a{color:var(--accent)}
     header();
     load();
   }
-  addEventListener("hashchange", () => { const v = location.hash === "#week" ? "week" : "day"; if (v !== S.view) setView(v); });
   if (location.hash === "#week") S.view = "week";
   $("v-day").onclick = () => setView("day");
   $("v-week").onclick = () => setView("week");
@@ -825,7 +840,7 @@ footer a{color:var(--accent)}
     loadNow();
   };
   addEventListener("keydown", e => {
-    if (e.target.closest("input,select,textarea")) return;
+    if (e.target.closest("input,select,textarea") || $("page-activity").hidden) return;
     if (e.key === "ArrowLeft") shift(-1);
     if (e.key === "ArrowRight" && S.date < S.today) shift(1);
   });
@@ -841,7 +856,16 @@ footer a{color:var(--accent)}
   setInterval(loadNow, 4000);
   setInterval(() => { if (!document.hidden && S.date === S.today) load(); }, 30000);
   setInterval(() => { if (!document.hidden) loadLimits(); }, 30000);
+
+  // shared with the Plan, Routine and Me pages
+  window.Pulse = { $, esc, fmt, col, post, clock, toIso, fromIso, addDays, hover, el, tip, CATS, PRODUCTIVE, DISTRACTING,
+    setActivityView: v => { if (v !== S.view) setView(v); } };
 })();
 </script>
+<script src="/static/common.js"></script>
+<script src="/static/plan.js"></script>
+<script src="/static/routine.js"></script>
+<script src="/static/me.js"></script>
+<script src="/static/app.js"></script>
 </body>
 </html>
