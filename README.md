@@ -91,6 +91,25 @@ How a block is checked:
 
 Use ⋯ on a block, or "Also counts as on plan" in Routine, to add apps or sites that should also count, for example `arxiv, acrobat` for paper reading.
 
+## Routine
+
+The **Routine** page holds everything that repeats. It drops into each day's plan by itself.
+
+- **Repeats:** every day, weekdays, weekends, certain days ("every Sunday 2–5 PM: research paper reading"), every few days (alternate days), every few weeks (every other Sunday), monthly on a date, monthly on a weekday ("first Sunday"), or just once.
+- **Habits:** items with no fixed time become daily habits to tick off.
+- **Calendar:** a month view of what's scheduled, with your plan score on past days.
+- **Exams and deadlines:** these show on your plan with a countdown.
+- **Coach settings:** reminder interval, snoozes, check-in interval, when your day starts (late nights before 4 AM count as the day before), review time, and your "followed the plan" target.
+
+## Me
+
+The **Me** page is about who you are and who you're becoming:
+
+- **Your own words:** your identity in a line, your why, values, strengths, what you're growing at, dreams, current goals, who you've been (a timeline), people you look up to, and words you live by.
+- **A letter to future you**, sealed until a date you choose.
+- **The evidence:** your last 30 days from what Pulse recorded. Focused hours, study and coding time, days planned, average plan score, best streak, the projects you built, where you studied, and the lessons from your reviews.
+- **Goals with real hours:** link routine items to a goal and each goal shows how many hours you actually put into it.
+
 ## "Still there?" check
 
 When you haven't touched the mouse or keyboard for 3 minutes, a small card appears in the bottom-right corner:
