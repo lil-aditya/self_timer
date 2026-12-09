@@ -794,3 +794,133 @@ def _profile_payload(p, today):
     out["letter"] = {"open_on": lt.get("open_on", ""), "written": lt.get("written", ""), "sealed": sealed,
                      "has_text": bool(lt.get("text")), "text": "" if sealed else lt.get("text", "")}
     return out
+
+
+def api_get(path, q, db_path, rules):
+    if not path.startswith(("/api/plan", "/api/routine", "/api/calendar", "/api/profile", "/api/me")):
+        return None
+    now = time.time()
+    routine = load_routine()
+    today = plan_date_for(now, routine["settings"])
+    conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        if path == "/api/plan":
+            d = _date((q.get("date") or [""])[0]) or today
+            return 200, _plan_payload(conn, rules, d, routine, now)
+        if path == "/api/routine":
+            return 200, {"settings": routine["settings"], "items": routine["items"], "deadlines": routine["deadlines"],
+                         "categories": BLOCK_CATEGORIES, "deadline_kinds": DEADLINE_KINDS, "today": today.isoformat(),
+                         "goals": [{"id": g["id"], "title": g["title"]} for g in load_profile()["goals"]]}
+        if path == "/api/calendar":
+            m = re.match(r"^(\d{4})-(\d{2})$", (q.get("month") or [""])[0])
+            y, mo = (int(m.group(1)), int(m.group(2))) if m and 1 <= int(m.group(2)) <= 12 else (today.year, today.month)
+            return 200, _month(conn, rules, routine, y, mo, now)
+        if path == "/api/profile":
+            return 200, _profile_payload(load_profile(), today)
+        if path == "/api/me":
+            return 200, _me(conn, rules, routine, now)
+    finally:
+        conn.close()
+    return 404, {"error": "not found"}
+
+
+def api_post(path, body, db_path, rules):
+    if not path.startswith(("/api/plan", "/api/routine", "/api/profile")):
+        return None
+    now = time.time()
+    routine = load_routine()
+    today = plan_date_for(now, routine["settings"])
+
+    def plan_reply(d):
+        conn = sqlite3.connect(db_path, timeout=10)
+        try:
+            return 200, _plan_payload(conn, rules, d, routine, now)
+        finally:
+            conn.close()
+
+    if path == "/api/plan":
+        d = _date(body.get("date")) or today
+        if d < today:
+            raise ValueError("Past days can't be re-planned. You can still tick habits and write the review.")
+        save_plan(d, body, routine)
+        return plan_reply(d)
+    if path == "/api/plan/check":
+        d = _date(body.get("date")) or today
+        kind, done = body.get("kind"), bool(body.get("done"))
+
+        def apply(p):
+            if kind == "habit":
+                for h in p["habits"]:
+                    if h["id"] == body.get("id"):
+                        h["done"] = done
+            elif kind == "priority":
+                i = int(body.get("index", -1))
+                if 0 <= i < len(p["priorities"]):
+                    p["priorities"][i]["done"] = done
+        update_plan(d, apply, routine)
+        return plan_reply(d)
+    if path == "/api/plan/review":
+        d = _date(body.get("date")) or today
+        r = body.get("review") or {}
+        review = {k: _s(r.get(k), 1500) for k in ("wins", "misses", "lesson", "tomorrow")}
+        for k in ("rating", "energy"):
+            v = int(r.get(k) or 0)
+            review[k] = v if 1 <= v <= 5 else None
+        review["done_at"] = time.time()
+        update_plan(d, lambda p: p.__setitem__("review", review), routine)
+        return plan_reply(d)
+    if path == "/api/routine/item":
+        with _lock:
+            r = load_routine()
+            old = next((x for x in r["items"] if x["id"] == body.get("id")), None)
+            it = clean_item(body, old)
+            r["items"] = [x for x in r["items"] if x["id"] != it["id"]] + [it]
+            save_routine(r)
+        return 200, {"ok": True, "item": it}
+    if path == "/api/routine/item/delete":
+        with _lock:
+            r = load_routine()
+            r["items"] = [x for x in r["items"] if x["id"] != body.get("id")]
+            save_routine(r)
+        return 200, {"ok": True}
+    if path == "/api/routine/settings":
+        s = dict(routine["settings"])
+        b = body or {}
+        for k in ("enforce_plan", "checkins"):
+            if k in b:
+                s[k] = bool(b[k])
+        for k, lo, hi in (("plan_reminder_minutes", 2, 60), ("max_snoozes", 0, 10), ("checkin_minutes", 10, 120),
+                          ("on_plan_target", 10, 100)):
+            if k in b:
+                s[k] = max(lo, min(hi, int(b[k])))
+        for k in ("day_starts_at", "review_after"):
+            if k in b and _HM.match(str(b[k])):
+                s[k] = b[k]
+        with _lock:
+            r = load_routine()
+            r["settings"] = s
+            save_routine(r)
+        return 200, {"ok": True, "settings": s}
+    if path == "/api/routine/deadline":
+        title, d = _s(body.get("title"), 100), _date(body.get("date"))
+        if not title or not d:
+            raise ValueError("A deadline needs a name and a date.")
+        with _lock:
+            r = load_routine()
+            dl = {"id": _s(body.get("id"), 20) or _id(), "title": title, "date": d.isoformat(),
+                  "kind": body.get("kind") if body.get("kind") in DEADLINE_KINDS else "Other", "done": bool(body.get("done"))}
+            r["deadlines"] = [x for x in r["deadlines"] if x["id"] != dl["id"]] + [dl]
+            save_routine(r)
+        return 200, {"ok": True, "deadline": dl}
+    if path == "/api/routine/deadline/delete":
+        with _lock:
+            r = load_routine()
+            r["deadlines"] = [x for x in r["deadlines"] if x["id"] != body.get("id")]
+            save_routine(r)
+        return 200, {"ok": True}
+    if path == "/api/profile":
+        with _lock:
+            p = _clean_profile(body or {}, load_profile())
+            _write(PROFILE_PATH, p)
+        return 200, _profile_payload(p, today)
+    return 404, {"error": "not found"}
