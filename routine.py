@@ -134,3 +134,92 @@ def clock(ts):
 
 
 fmt = report._fmt
+
+
+# ---- recurrence ---------------------------------------------------------------------------
+def _date(s):
+    try:
+        return date.fromisoformat(s) if s else None
+    except ValueError:
+        return None
+
+
+def occurs(item, d):
+    rep = item.get("repeat") or {"type": "daily"}
+    f, u = _date(item.get("from")), _date(item.get("until"))
+    if (f and d < f) or (u and d > u) or d.isoformat() in (item.get("skip") or []):
+        return False
+    t = rep.get("type", "daily")
+    if t == "daily":
+        return True
+    if t == "weekdays":
+        return d.weekday() < 5
+    if t == "weekends":
+        return d.weekday() >= 5
+    if t == "weekly":
+        return d.weekday() in rep.get("days", [])
+    if t == "every_n_days":
+        return (d - (f or d)).days % max(1, int(rep.get("n", 2))) == 0
+    if t == "every_n_weeks":
+        if d.weekday() not in rep.get("days", []):
+            return False
+        a = f or d
+        weeks = ((d - timedelta(days=d.weekday())) - (a - timedelta(days=a.weekday()))).days // 7
+        return weeks % max(1, int(rep.get("n", 2))) == 0
+    if t == "monthly_date":
+        last = calendar.monthrange(d.year, d.month)[1]
+        return d.day == min(int(rep.get("day", 1)), last)
+    if t == "monthly_weekday":
+        if d.weekday() != int(rep.get("weekday", 6)):
+            return False
+        nth = int(rep.get("nth", 1))
+        return (d + timedelta(days=7)).month != d.month if nth == -1 else (d.day - 1) // 7 + 1 == nth
+    if t == "once":
+        return d.isoformat() == rep.get("date")
+    return False
+
+
+def clean_item(raw, existing=None):
+    """Validates a routine item coming from the dashboard."""
+    it = dict(existing or {})
+    it["id"] = (existing or {}).get("id") or _id()
+    it["title"] = _s(raw.get("title"), 80)
+    if not it["title"]:
+        raise ValueError("Give it a name, for example \"Research paper reading\".")
+    it["category"] = raw.get("category") if raw.get("category") in BLOCK_CATEGORIES else "Focus"
+    start, end = _s(raw.get("start"), 5), _s(raw.get("end"), 5)
+    if start or end:
+        if not (_HM.match(start) and _HM.match(end)) or start == end:
+            raise ValueError("Times must look like 14:00 and the end must differ from the start.")
+        it["start"], it["end"] = start, end
+    else:
+        it.pop("start", None)
+        it.pop("end", None)          # no time: a habit you tick off
+    rep = raw.get("repeat") or {}
+    t = rep.get("type") if rep.get("type") in REPEAT_TYPES else "daily"
+    clean = {"type": t}
+    if t in ("weekly", "every_n_weeks"):
+        days = sorted({int(x) for x in rep.get("days", []) if str(x).isdigit() and 0 <= int(x) <= 6})
+        if not days:
+            raise ValueError("Pick at least one weekday.")
+        clean["days"] = days
+    if t in ("every_n_days", "every_n_weeks"):
+        clean["n"] = max(1, min(365, int(rep.get("n") or 2)))
+    if t == "monthly_date":
+        clean["day"] = max(1, min(31, int(rep.get("day") or 1)))
+    if t == "monthly_weekday":
+        clean["weekday"] = max(0, min(6, int(rep.get("weekday") if rep.get("weekday") is not None else 6)))
+        nth = int(rep.get("nth") or 1)
+        clean["nth"] = nth if nth in (1, 2, 3, 4, -1) else 1
+    if t == "once":
+        if not _date(rep.get("date")):
+            raise ValueError("Pick the date.")
+        clean["date"] = rep["date"]
+    it["repeat"] = clean
+    it["from"] = raw.get("from") if _date(raw.get("from")) else it.get("from") or date.today().isoformat()
+    it["until"] = raw.get("until") if _date(raw.get("until")) else None
+    it["goal"] = _s(raw.get("goal"), 20) or None
+    it["match"] = [m for m in (_s(x, 40).lower() for x in (raw.get("match") or [])) if m][:12]
+    it["note"] = _s(raw.get("note"), 300)
+    it["skip"] = [x for x in (existing or {}).get("skip", []) if _date(x)]
+    return it
