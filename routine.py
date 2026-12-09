@@ -662,3 +662,135 @@ class Coach(threading.Thread):
                 update_plan(pdate, apply, routine)
                 if bid == "change":
                     self._open("#plan")
+
+
+# ---- dashboard API ------------------------------------------------------------------------------
+def _plan_payload(conn, rules, d, routine, now):
+    st = routine["settings"]
+    today = plan_date_for(now, st)
+    plan = get_plan(d, routine)
+    profile = load_profile()
+    items = {it["id"]: {"title": it["title"], "repeat": it["repeat"], "from": it.get("from")} for it in routine["items"]}
+    out = {"plan": plan, "date": d.isoformat(), "today": today.isoformat(), "settings": st, "items": items,
+           "categories": BLOCK_CATEGORIES, "goals": [{"id": g["id"], "title": g["title"]} for g in profile["goals"]],
+           "deadlines": upcoming_deadlines(routine, today, 21), "saved": os.path.exists(plan_path(d))}
+    if d <= today and plan.get("confirmed"):
+        out["stats"] = plan_stats(conn, rules, plan, st, now)
+    elif d <= today:
+        ds, de = day_span(d, st)
+        ev = report.load_events(conn, ds, min(de, now), rules) if now > ds else []
+        out["stats"] = {"blocks": [], "score": None, "tracked": round(sum(e["d"] for e in ev)),
+                        "unplanned": round(sum(e["d"] for e in ev)), "timeline": report.timeline(ev),
+                        "day_start": ds, "day_end": de}
+    if d == today:
+        hist = history(conn, rules, st, today, now, 60)
+        out["streaks"] = streaks(hist, st, bool(plan.get("confirmed")))
+    return out
+
+
+def _month(conn, rules, routine, y, m, now):
+    st = routine["settings"]
+    today = plan_date_for(now, st)
+    days = []
+    for day in range(1, calendar.monthrange(y, m)[1] + 1):
+        d = date(y, m, day)
+        p = read_plan(d)
+        if p and p.get("confirmed"):
+            entries = [{"title": b["title"], "category": b["category"], "start": b["start"], "end": b["end"]} for b in p["blocks"]]
+        else:
+            entries = [{"title": it["title"], "category": it["category"], "start": it.get("start"), "end": it.get("end")}
+                       for it in routine["items"] if occurs(it, d)]
+            entries.sort(key=lambda x: (x["start"] is None, (hm(x["start"]) - hm(st["day_starts_at"])) % 1440 if x["start"] else 0))
+        score = None
+        if p and p.get("confirmed") and d <= today:
+            f = final_of(conn, rules, d, st, now, p) if d < today else None
+            score = f["score"] if f else plan_stats(conn, rules, p, st, now)["score"]
+        dls = [x for x in routine["deadlines"] if x.get("date") == d.isoformat()]
+        days.append({"date": d.isoformat(), "entries": entries, "planned": bool(p and p.get("confirmed")),
+                     "score": score, "reviewed": bool(p and p.get("review")), "deadlines": dls})
+    return {"month": f"{y:04d}-{m:02d}", "today": today.isoformat(), "days": days,
+            "target": st["on_plan_target"]}
+
+
+def _me(conn, rules, routine, now):
+    st = routine["settings"]
+    today = plan_date_for(now, st)
+    start = report.midnight(today - timedelta(days=29))
+    events = report.load_events(conn, start, now, rules)
+    s = report.summarize(events, rules)
+    projects = {}
+    for a in s["apps"]:
+        if a["exe"] in VSCODE_LIKE or a["exe"] in PROJECT_FIRST:
+            for x in a["details"]:
+                projects[x["name"]] = projects.get(x["name"], 0) + x["secs"]
+    study_sites = [x for x in s["sites"] if x["cat"] == "Study"][:5]
+    hist = history(conn, rules, st, today, now, 30)
+    scores = [h["score"] for h in hist if h["score"] is not None]
+    # time put into each goal through the routine blocks linked to it
+    goal_secs = {}
+    for i in range(30):
+        d = today - timedelta(days=i)
+        p = read_plan(d)
+        if not p or not p.get("confirmed"):
+            continue
+        f = p.get("final") or (final_of(conn, rules, d, st, now, p) if d < today else
+                               {"blocks": {b["id"]: b["on"] for b in plan_stats(conn, rules, p, st, now)["blocks"]}})
+        for b in p["blocks"]:
+            if b.get("goal"):
+                goal_secs[b["goal"]] = goal_secs.get(b["goal"], 0) + (f or {}).get("blocks", {}).get(b["id"], 0)
+    lessons = []
+    for i in range(30):
+        p = read_plan(today - timedelta(days=i))
+        if p and p.get("review") and p["review"].get("lesson"):
+            lessons.append({"date": p["date"], "text": p["review"]["lesson"]})
+    row = conn.execute("SELECT MIN(t0), SUM(t1 - t0) FROM events").fetchone()
+    return {
+        "days": 30, "today": today.isoformat(), "total": s["total"], "focus": s["focus"], "categories": s["categories"],
+        "projects": [{"name": k, "secs": v} for k, v in sorted(projects.items(), key=lambda kv: -kv[1])[:5]],
+        "study_sites": [{"name": x["name"], "secs": x["secs"]} for x in study_sites],
+        "planned_days": sum(1 for h in hist if h["planned"]), "avg_score": round(sum(scores) / len(scores)) if scores else None,
+        "reviews": sum(1 for h in hist if h["reviewed"]), "streaks": streaks(hist, st, False),
+        "goal_secs": goal_secs, "lessons": lessons[:6],
+        "since": row[0], "lifetime": round(row[1] or 0),
+        "routine_items": [{"title": it["title"], "goal": it.get("goal"), "repeat": it["repeat"]} for it in routine["items"]],
+    }
+
+
+def _clean_profile(body, old):
+    p = dict(old)
+    for k in ("name", "identity", "why"):
+        if k in body:
+            p[k] = _s(body[k], 60 if k == "name" else 1200)
+    for k in ("values", "strengths", "growth", "quotes"):
+        if k in body:
+            p[k] = [x for x in (_s(v, 300) for v in body[k] or []) if x][:30]
+    specs = {"dreams": ("title", "horizon", "why"), "goals": ("title", "by", "why", "done"),
+             "past": ("when", "title", "note"), "role_models": ("name", "why")}
+    for k, fields in specs.items():
+        if k in body:
+            rows = []
+            for r in (body[k] or [])[:40]:
+                row = {"id": _s(r.get("id"), 20) or _id()}
+                for f in fields:
+                    row[f] = bool(r.get(f)) if f == "done" else _s(r.get(f), 600)
+                if row.get("title") or row.get("name"):
+                    rows.append(row)
+            p[k] = rows
+    if isinstance(body.get("letter"), dict):
+        lt = body["letter"]
+        if lt.get("text") is not None:          # a new letter replaces the sealed one
+            p["letter"] = {"text": _s(lt.get("text"), 8000), "open_on": lt.get("open_on") if _date(lt.get("open_on")) else "",
+                           "written": date.today().isoformat()}
+        elif "open_on" in lt and _date(lt.get("open_on")):
+            p["letter"]["open_on"] = lt["open_on"]
+    p["updated"] = time.time()
+    return p
+
+
+def _profile_payload(p, today):
+    out = dict(p)
+    lt = dict(p.get("letter") or {})
+    sealed = bool(lt.get("text")) and bool(lt.get("open_on")) and lt["open_on"] > today.isoformat()
+    out["letter"] = {"open_on": lt.get("open_on", ""), "written": lt.get("written", ""), "sealed": sealed,
+                     "has_text": bool(lt.get("text")), "text": "" if sealed else lt.get("text", "")}
+    return out
